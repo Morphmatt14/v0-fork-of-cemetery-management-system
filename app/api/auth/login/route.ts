@@ -2,6 +2,61 @@ import { NextRequest, NextResponse } from 'next/server'
 import { supabaseServer } from '@/lib/supabase-server'
 import bcrypt from 'bcryptjs'
 
+// Dev-only default credential hashes (admin123 / emp123)
+// These are used to seed missing admin/employee rows in non-production environments
+const DEV_ADMIN_HASH = '$2b$10$5j00crXy0vzsdKZvZCoDGOLNLQEJH0PqRSAXelwhnevC1Nq5JdfC.'
+const DEV_EMPLOYEE_HASH = '$2b$10$wxirRKTKDQUS4my/F/ba9eQ1wP.2ZE0O8RkLmqwaUdh.rXD4/9FzK'
+
+async function ensureDevDefaultUser(
+  table: 'admins' | 'employees',
+  userType: 'admin' | 'employee',
+  username: string,
+) {
+  if (process.env.NODE_ENV === 'production') return null
+
+  const expectedUsername = userType === 'admin' ? 'admin' : 'employee'
+  if (username !== expectedUsername) return null
+
+  try {
+    const { data: existing, error: fetchError } = await supabaseServer
+      .from(table)
+      .select('*')
+      .eq('username', expectedUsername)
+      .is('deleted_at', null)
+      .single()
+
+    if (!fetchError && existing) {
+      return existing
+    }
+
+    const password_hash = userType === 'admin' ? DEV_ADMIN_HASH : DEV_EMPLOYEE_HASH
+    const name = userType === 'admin' ? 'Master Admin' : 'Default Employee'
+    const email = userType === 'admin' ? 'admin@smpi.com' : 'employee@smpi.com'
+
+    const { data: inserted, error: insertError } = await supabaseServer
+      .from(table)
+      .insert({
+        username: expectedUsername,
+        password_hash,
+        name,
+        email,
+        status: 'active',
+      })
+      .select('*')
+      .single()
+
+    if (insertError) {
+      console.error('[API] Failed to seed dev default user:', insertError)
+      return null
+    }
+
+    return inserted
+  } catch (err) {
+    console.error('[API] ensureDevDefaultUser error:', err)
+    return null
+  }
+}
+
 // ============================================================================
 // SERVER-SIDE LOGIN API
 // ============================================================================
@@ -30,13 +85,26 @@ export async function POST(request: NextRequest) {
     const usernameField = userType === 'client' ? 'email' : 'username'
 
     // Fetch user from database
-    const { data: user, error } = await supabaseServer
+    let { data: user, error } = await supabaseServer
       .from(table)
       .select('*')
       .eq(usernameField, username)
       .eq('status', 'active')
       .is('deleted_at', null)
       .single()
+
+    // In dev, auto-seed default admin/employee accounts if missing
+    if ((error || !user) && (userType === 'admin' || userType === 'employee')) {
+      const seeded = await ensureDevDefaultUser(
+        userType === 'admin' ? 'admins' : 'employees',
+        userType,
+        username,
+      )
+      if (seeded) {
+        user = seeded
+        error = null as any
+      }
+    }
 
     if (error || !user) {
       console.log('[API] User not found:', error)

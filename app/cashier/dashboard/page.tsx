@@ -72,6 +72,9 @@ const paymentMethodOptions = ["Cash", "Bank Transfer", "Check", "Online Payment"
 
 const paymentStatusOptions = ["Completed", "Pending", "Overdue", "Cancelled", "Refunded"]
 
+// Base overdue interest rate applied per full month of delay when confirming payments marked as Overdue
+const OVERDUE_INTEREST_RATE_PER_MONTH = 0.02
+
 const UUID_REGEX = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-5][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}$/
 
 const createEmptyPaymentForm = (): PaymentFormState => ({
@@ -102,6 +105,12 @@ export default function CashierDashboardPage() {
   const [submittingPayment, setSubmittingPayment] = useState(false)
   const [clientLotOptions, setClientLotOptions] = useState<{ id: string; label: string; raw: any }[]>([])
   const [isLoadingClientLots, setIsLoadingClientLots] = useState(false)
+  const [isPlanDialogOpen, setIsPlanDialogOpen] = useState(false)
+  const [isLoadingPlan, setIsLoadingPlan] = useState(false)
+  const [planPreview, setPlanPreview] = useState<{
+    plan: any
+    nextInstallment: any | null
+  } | null>(null)
 
   useEffect(() => {
     const cashierSession = localStorage.getItem("cashierSession")
@@ -171,17 +180,54 @@ export default function CashierDashboardPage() {
   }
 
   const openAcceptPaymentDialog = (prefill?: any) => {
+    const baseAmount = Number(prefill?.amount) || 0
+    const status = (prefill?.payment_status || "").toLowerCase()
+    const isOverdue = status === "overdue"
+
+    let monthsOverdue = 0
+    if (isOverdue) {
+      const rawDue = prefill?.due_date || prefill?.payment_date
+      if (rawDue) {
+        const due = new Date(rawDue)
+        if (!Number.isNaN(due.getTime())) {
+          const now = new Date()
+          const diffMs = now.getTime() - due.getTime()
+          const diffDays = Math.floor(diffMs / (1000 * 60 * 60 * 24))
+          if (diffDays > 0) {
+            monthsOverdue = Math.max(1, Math.floor(diffDays / 30))
+          }
+        }
+      }
+      if (!monthsOverdue) {
+        monthsOverdue = 1
+      }
+    }
+
+    const effectiveRate = isOverdue && baseAmount > 0 ? OVERDUE_INTEREST_RATE_PER_MONTH * monthsOverdue : 0
+    const penaltyAmount = baseAmount * effectiveRate
+    const finalAmount = baseAmount + penaltyAmount
+
+    const existingNotes: string = prefill?.notes || ""
+    const penaltyNote =
+      isOverdue && penaltyAmount > 0
+        ? `Includes overdue interest of ${(effectiveRate * 100).toFixed(1)}% applied to a base amount of ${formatCurrency(baseAmount)} (penalty: ${formatCurrency(penaltyAmount)}).`
+        : ""
+
     setPaymentForm({
       clientId: prefill?.client_id || "",
       clientName: prefill?.clients?.name || "",
       clientEmail: prefill?.clients?.email || "",
       lotId: prefill?.lot_id || "",
-      amount: prefill?.amount?.toString() || "",
+      amount: finalAmount ? finalAmount.toString() : baseAmount.toString() || "",
       paymentType: prefill?.payment_type || "Walk-in Payment",
       paymentMethod: prefill?.payment_method || "Cash",
-      paymentStatus: prefill?.payment_status || "Completed",
-      notes: prefill?.notes || "",
-      agreementText: "",
+      // When the cashier opens this dialog (especially from the queue),
+      // default to marking the payment as Completed so that confirming it
+      // actually records a completed payment, updates balances/revenue,
+      // and exposes invoices. The cashier can still change this manually.
+      paymentStatus: "Completed",
+      notes: penaltyNote ? `${existingNotes ? `${existingNotes}\n` : ""}${penaltyNote}` : existingNotes,
+      agreementText: penaltyNote || "",
       sourcePaymentId: prefill?.id || "",
     })
     setIsAcceptPaymentOpen(true)
@@ -250,6 +296,55 @@ export default function CashierDashboardPage() {
     }
     loadClientLots(trimmedId)
   }, [paymentForm.clientId, loadClientLots])
+
+  const openPlanDialogForClient = async (clientId?: string | null) => {
+    if (!clientId) return
+
+    setIsLoadingPlan(true)
+    try {
+      const response = await fetch(`/api/client/payment-plans?clientId=${clientId}`)
+      const payload = await response.json()
+
+      if (!response.ok || payload?.success === false) {
+        throw new Error(payload?.error || 'Failed to load payment plans')
+      }
+
+      const plans: any[] = payload.data || []
+      if (!plans.length) {
+        toast({
+          title: 'No payment plan found',
+          description: 'This client does not have any recorded payment plans yet.',
+        })
+        return
+      }
+
+      const pendingInstallments = plans
+        .flatMap((plan) => (plan.installments || []).map((inst: any) => ({ ...inst, plan })))
+        .filter((inst) => inst.status === 'pending')
+        .sort((a, b) => new Date(a.due_date).getTime() - new Date(b.due_date).getTime())
+
+      const best = pendingInstallments[0] || null
+      if (!best) {
+        toast({
+          title: 'Plan fully paid',
+          description: 'All installments for this clients plans have been paid.',
+        })
+        return
+      }
+
+      setPlanPreview({ plan: best.plan, nextInstallment: best })
+      setIsPlanDialogOpen(true)
+    } catch (error: any) {
+      console.error('[CashierDashboard] Failed to load payment plan:', error)
+      toast({
+        title: 'Unable to load plan',
+        description: error?.message || 'Please try again later.',
+        variant: 'destructive',
+      })
+    } finally {
+      setIsLoadingPlan(false)
+    }
+  }
 
   const handleSubmitPayment = async (event: React.FormEvent) => {
     event.preventDefault()
@@ -454,11 +549,46 @@ export default function CashierDashboardPage() {
                         <Badge variant="outline">{payment.payment_status}</Badge>
                       </TableCell>
                       <TableCell>
-                        {payment.payment_date
-                          ? new Date(payment.payment_date).toLocaleDateString()
-                          : "—"}
+                        <div>
+                          {payment.payment_date
+                            ? new Date(payment.payment_date).toLocaleDateString()
+                            : "—"}
+                        </div>
+                        {payment.due_date && (
+                          <div className="text-xs text-muted-foreground">
+                            {(() => {
+                              const raw = payment.due_date as string
+                              const due = new Date(raw)
+                              if (Number.isNaN(due.getTime())) {
+                                return `Due: ${raw}`
+                              }
+                              const now = new Date()
+                              const diffMs = now.getTime() - due.getTime()
+                              const diffDays = Math.floor(diffMs / (1000 * 60 * 60 * 24))
+                              if (diffDays <= 0) {
+                                return `Due: ${due.toLocaleDateString()}`
+                              }
+                              const monthsLate = Math.floor(diffDays / 30)
+                              if (monthsLate >= 3) {
+                                return `Delinquent: ${diffDays} day(s) overdue`
+                              }
+                              return `Overdue by ${diffDays} day(s)`
+                            })()}
+                          </div>
+                        )}
                       </TableCell>
-                      <TableCell className="text-right">
+                      <TableCell className="text-right space-x-2">
+                        {payment.client_id && (
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            className="border-blue-600 text-blue-600 hover:bg-blue-50"
+                            onClick={() => openPlanDialogForClient(payment.client_id)}
+                            disabled={isLoadingPlan}
+                          >
+                            View Plan
+                          </Button>
+                        )}
                         <Button
                           size="sm"
                           variant="outline"
@@ -715,6 +845,70 @@ export default function CashierDashboardPage() {
               </Button>
             </div>
           </form>
+        </DialogContent>
+      </Dialog>
+      <Dialog open={isPlanDialogOpen} onOpenChange={setIsPlanDialogOpen}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>Client Payment Plan</DialogTitle>
+            <DialogDescription>
+              Overview of the clients active payment plan and the next installment due.
+            </DialogDescription>
+          </DialogHeader>
+          {planPreview ? (
+            <div className="space-y-4 text-sm">
+              <div className="flex items-center justify-between">
+                <div>
+                  <p className="text-xs text-muted-foreground">Plan Type</p>
+                  <p className="font-semibold capitalize">{planPreview.plan.plan_type}</p>
+                </div>
+                <div className="text-right">
+                  <p className="text-xs text-muted-foreground">Total Amount</p>
+                  <p className="font-semibold">{formatCurrency(planPreview.plan.total_amount || 0)}</p>
+                </div>
+              </div>
+              {planPreview.plan.metadata && (
+                <div className="grid grid-cols-2 gap-3 rounded-md border bg-muted/40 p-3">
+                  <div>
+                    <p className="text-xs text-muted-foreground">Principal</p>
+                    <p className="font-medium">
+                      {formatCurrency(Number(planPreview.plan.metadata.principal) || 0)}
+                    </p>
+                  </div>
+                  <div>
+                    <p className="text-xs text-muted-foreground">Interest Rate</p>
+                    <p className="font-medium">
+                      {((Number(planPreview.plan.metadata.interestRate) || 0) * 100).toFixed(1)}%
+                    </p>
+                  </div>
+                </div>
+              )}
+              <div className="rounded-md bg-blue-50 border border-blue-100 p-3">
+                <p className="text-xs text-blue-600 font-medium">Next Installment</p>
+                <p className="text-sm font-semibold text-blue-900">
+                  {formatCurrency(planPreview.nextInstallment.amount || 0)}
+                </p>
+                <p className="text-xs text-blue-700">
+                  Due {new Date(planPreview.nextInstallment.due_date).toLocaleDateString()}
+                </p>
+                {planPreview.nextInstallment.invoice?.pdf_url && (
+                  <Button asChild variant="outline" size="sm" className="mt-2">
+                    <a
+                      href={planPreview.nextInstallment.invoice.pdf_url}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                    >
+                      Open Invoice
+                    </a>
+                  </Button>
+                )}
+              </div>
+            </div>
+          ) : (
+            <p className="text-sm text-muted-foreground">
+              {isLoadingPlan ? 'Loading plan details…' : 'No plan data available.'}
+            </p>
+          )}
         </DialogContent>
       </Dialog>
     </div>

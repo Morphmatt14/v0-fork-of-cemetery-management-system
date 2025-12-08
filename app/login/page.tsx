@@ -98,8 +98,14 @@ export default function LoginPage() {
           timestamp: Date.now()
         }))
 
-        console.log('[Client Login] Login successful, redirecting...')
-        router.push("/client/dashboard")
+        const mustChange = Boolean(data.mustChangePassword || data.user?.must_change_password)
+
+        console.log('[Client Login] Login successful, redirecting...', { mustChange })
+        if (mustChange) {
+          router.push("/client/change-password")
+        } else {
+          router.push("/client/dashboard")
+        }
       } else {
         setError(data.error || "Invalid email or password")
         console.log('[Client Login] Login failed:', data.error)

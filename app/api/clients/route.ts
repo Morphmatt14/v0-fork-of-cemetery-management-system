@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server'
 import path from 'node:path'
 import { readFile } from 'node:fs/promises'
+import { randomUUID } from 'crypto'
 import bcrypt from 'bcryptjs'
 import { supabaseServer } from '@/lib/supabase-server'
 import { generateOwnershipCertificatePdfBuffer } from '@/lib/services/contract'
@@ -32,6 +33,9 @@ const ALLOWED_LOOKUP_COLUMNS: Record<string, ClientLookupColumn> = {
 const CERTIFICATE_TEMPLATE_PATH =
   process.env.CERTIFICATE_TEMPLATE_PATH ||
   path.join(process.cwd(), 'documents', 'CertificateofOwnershipSurigaoMemorialPark.pdf')
+
+const LOT_AVAILABLE_STATUSES = ['available', 'vacant']
+const LOT_RESERVABLE_STATUSES = ['Available', 'available', 'Vacant', 'vacant']
 
 async function uploadTemplateCertificate(clientId: string) {
   try {
@@ -144,11 +148,11 @@ export async function POST(request: NextRequest) {
 
     console.log('[Clients API] Creating client:', body.email)
 
-    // Validate required fields
-    if (!body.email || !body.password_hash || !body.name) {
+    // Validate required fields (password will be generated automatically if not provided)
+    if (!body.email || !body.name) {
       return NextResponse.json({
         success: false,
-        error: 'Missing required fields: email, password, name'
+        error: 'Missing required fields: email, name'
       }, { status: 400 })
     }
 
@@ -231,7 +235,8 @@ export async function POST(request: NextRequest) {
         if (fuzzyLot) {
           targetLot = fuzzyLot
           const ineligibleLotStatus = ['reserved', 'occupied', 'maintenance']
-          if (ineligibleLotStatus.includes(targetLot.status.toLowerCase())) {
+          const lotStatus = (targetLot.status || '').toString().trim().toLowerCase()
+          if (ineligibleLotStatus.includes(lotStatus)) {
             return NextResponse.json({
               success: false,
               error: 'Selected lot is no longer available.'
@@ -243,8 +248,8 @@ export async function POST(request: NextRequest) {
     }
 
     if (targetLot) {
-      const lotStatus = (targetLot.status || '').toString().toLowerCase()
-      if (lotStatus !== 'available') {
+      const lotStatus = (targetLot.status || '').toString().trim().toLowerCase()
+      if (!LOT_AVAILABLE_STATUSES.includes(lotStatus)) {
         return NextResponse.json({
           success: false,
           error: 'Selected lot is no longer available.'
@@ -255,12 +260,26 @@ export async function POST(request: NextRequest) {
         success: false,
         error: `Selected lot could not be found (lot_id: ${lotId}, lot_number: ${normalizedContractLotNumber || body.contract_lot_number || 'N/A'}).`
       }, { status: 404 })
+    } else if (!targetLot && !lotId && (normalizedContractLotNumber || body.contract_lot_number)) {
+      return NextResponse.json({
+        success: false,
+        error: `Selected lot could not be found (lot_number: ${normalizedContractLotNumber || body.contract_lot_number}). Please refresh the dashboard and select an available lot from the list.`
+      }, { status: 404 })
     }
 
-    // Hash the password if it's not already hashed
-    let passwordHash = body.password_hash
-    if (!passwordHash.startsWith('$2a$') && !passwordHash.startsWith('$2b$')) {
-      passwordHash = await hashPassword(body.password_hash)
+    // Prepare password: if caller did not provide one, generate a temporary
+    // password that will be required to change on first login.
+    let plainTempPassword: string | null = null
+    let passwordHash: string
+
+    if (body.password_hash) {
+      passwordHash = body.password_hash
+      if (!passwordHash.startsWith('$2a$') && !passwordHash.startsWith('$2b$')) {
+        passwordHash = await hashPassword(passwordHash)
+      }
+    } else {
+      plainTempPassword = randomUUID().slice(0, 10)
+      passwordHash = await hashPassword(plainTempPassword)
     }
 
     const preferredPaymentMethod = body.preferred_payment_method || 'cash'
@@ -288,6 +307,10 @@ export async function POST(request: NextRequest) {
       contract_authorized_by: body.contract_authorized_by || null,
       contract_authorized_pos: body.contract_authorized_pos || null,
       contract_pdf_url: body.contract_pdf_url || null,
+      // Newly created clients that received an auto-generated password must
+      // change it on first login. When a specific password was supplied via
+      // the API (e.g. test flows), this flag remains false.
+      must_change_password: plainTempPassword !== null,
       join_date: now.split('T')[0], // Add join_date as YYYY-MM-DD
       created_at: now,
       updated_at: now
@@ -372,7 +395,6 @@ export async function POST(request: NextRequest) {
           updated_at: new Date().toISOString()
         })
         .eq('id', targetLot.id)
-        .eq('status', 'Available')
         .select('*')
         .single()
 
@@ -433,20 +455,52 @@ export async function POST(request: NextRequest) {
         if (!existingPending || existingPending.length === 0) {
           const referenceNumber = `AUTO-${Date.now().toString(36).toUpperCase()}-${data.id.slice(0, 6).toUpperCase()}`
 
-          await supabaseServer.from('payments').insert({
-            client_id: data.id,
-            lot_id: updatedLot.id,
-            amount: lotBalance,
-            payment_type: 'Installment',
-            payment_method: 'Cash',
-            payment_status: 'Pending',
-            payment_date: new Date().toISOString(),
-            reference_number: referenceNumber,
-            notes: 'Auto-generated pending payment awaiting cashier confirmation.'
-          })
+          const { error: pendingInsertError } = await supabaseServer
+            .from('payments')
+            .insert({
+              client_id: data.id,
+              lot_id: updatedLot.id,
+              amount: lotBalance,
+              payment_type: 'Installment',
+              payment_method: 'Cash',
+              payment_status: 'Pending',
+              due_date: reservationDate,
+              reference_number: referenceNumber,
+              notes: 'Auto-generated pending payment awaiting cashier confirmation.'
+            })
+
+          if (pendingInsertError) {
+            console.error('[Clients API] Failed to insert auto pending payment:', {
+              error: pendingInsertError,
+              client_id: data.id,
+              lot_id: updatedLot.id,
+              reference_number: referenceNumber
+            })
+
+            // Hard-fail client creation if we cannot create the initial pending payment.
+            // This prevents creating clients that never appear in the cashier queue and
+            // surfaces database constraint problems (e.g. invalid payment_type/status)
+            // directly to the caller.
+            await revertClientAndLot()
+
+            const dbMessage =
+              (pendingInsertError as any)?.message ||
+              (pendingInsertError as any)?.details ||
+              'Failed to seed initial pending payment (database error).'
+
+            return NextResponse.json({
+              success: false,
+              error: dbMessage,
+            }, { status: 500 })
+          }
         }
       } catch (pendingError) {
         console.error('[Clients API] Failed to seed pending payment for queue:', pendingError)
+        await revertClientAndLot()
+        return NextResponse.json({
+          success: false,
+          error: 'Failed to seed initial pending payment for the cashier queue.',
+        }, { status: 500 })
       }
     }
 
@@ -496,6 +550,10 @@ export async function POST(request: NextRequest) {
           .eq('id', data.id)
 
         if (data.email) {
+          const loginBlock = plainTempPassword
+            ? `<p>Your temporary Client Portal password is: <strong>${plainTempPassword}</strong>.<br/>For security, you will be asked to change this password on your first login.</p>`
+            : ''
+
           await sendEmail({
             to: data.email,
             subject: 'Contract of Ownership - Surigao Memorial Park',
@@ -503,6 +561,7 @@ export async function POST(request: NextRequest) {
               <p>Hi ${data.name || 'Client'},</p>
               <p>Your Contract of Ownership has been generated. You can download it using the link below:</p>
               <p><a href="${contractUrl}" target="_blank" rel="noopener noreferrer">Download Contract</a></p>
+              ${loginBlock}
               <p>Thank you,<br/>Surigao Memorial Park</p>
             `
           })

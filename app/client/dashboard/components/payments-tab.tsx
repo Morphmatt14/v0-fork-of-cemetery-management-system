@@ -256,6 +256,27 @@ export function PaymentsTab({ payments, lots, clientId, paymentPlans = [], onRef
     return { price, totalPaid, outstanding }
   }
 
+  const getOverdueDescription = (payment: any): string | null => {
+    if (!payment?.status || payment.status.toLowerCase() !== 'overdue') return null
+
+    const rawDate = payment.due_date || payment.date
+    if (!rawDate) return 'Payment is overdue.'
+
+    const due = new Date(rawDate)
+    if (Number.isNaN(due.getTime())) return 'Payment is overdue.'
+
+    const now = new Date()
+    const diffMs = now.getTime() - due.getTime()
+    const diffDays = Math.floor(diffMs / (1000 * 60 * 60 * 24))
+    if (diffDays <= 0) return 'Payment is overdue.'
+
+    const monthsLate = Math.floor(diffDays / 30)
+    if (monthsLate >= 3) {
+      return `Delinquent: ${diffDays} day(s) overdue`
+    }
+    return `Overdue by ${diffDays} day(s)`
+  }
+
   return (
     <div className="space-y-6">
       {/* Header */}
@@ -436,6 +457,11 @@ export function PaymentsTab({ payments, lots, clientId, paymentPlans = [], onRef
                         <Badge variant="outline" className={getStatusColor(payment.status)}>
                           {payment.status || "Unknown"}
                         </Badge>
+                        {getOverdueDescription(payment) && (
+                          <p className="mt-1 text-xs text-red-600 max-w-xs">
+                            {getOverdueDescription(payment)}
+                          </p>
+                        )}
                         {payment.agreement_text && (
                           <p className="mt-2 text-xs text-gray-500 max-w-xs">
                             <span className="font-semibold text-gray-700">Agreement:</span> {payment.agreement_text}

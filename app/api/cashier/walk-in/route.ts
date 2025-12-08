@@ -108,6 +108,25 @@ async function recomputeLotAndClientBalance(clientId: string, lotId: string) {
   }
 }
 
+function normalizePaymentType(rawType?: string | null): string {
+  const value = (rawType || '').trim()
+
+  if (
+    value === 'Full Payment' ||
+    value === 'Installment' ||
+    value === 'Partial Payment' ||
+    value === 'Down Payment'
+  ) {
+    return value
+  }
+
+  if (value === 'Walk-in Payment') {
+    return 'Partial Payment'
+  }
+
+  return 'Partial Payment'
+}
+
 export async function POST(request: NextRequest) {
   try {
     const body = await request.json()
@@ -141,9 +160,12 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ success: false, error: 'paymentType and paymentMethod are required' }, { status: 400 })
     }
 
+    const normalizedPaymentType = normalizePaymentType(paymentType)
+
     let resolvedClientId = clientId?.trim() || ''
     let resolvedClientName = clientName?.trim() || ''
     let resolvedClientEmail = clientEmail?.trim() || ''
+    let newClientTempPassword: string | null = null
 
     if (!resolvedClientId) {
       if (!resolvedClientName || !resolvedClientEmail) {
@@ -179,6 +201,7 @@ export async function POST(request: NextRequest) {
             password_hash: passwordHash,
             name: resolvedClientName,
             status: 'active',
+            must_change_password: true,
             join_date: timestamp.split('T')[0],
             created_at: timestamp,
             updated_at: timestamp
@@ -191,6 +214,7 @@ export async function POST(request: NextRequest) {
           return NextResponse.json({ success: false, error: 'Unable to create client profile' }, { status: 500 })
         }
 
+        newClientTempPassword = tempPassword
         resolvedClientId = newClient.id
       }
     }
@@ -319,7 +343,7 @@ export async function POST(request: NextRequest) {
             client_id: resolvedClientId,
             lot_id: resolvedLotId,
             amount: paymentAmount,
-            payment_type: paymentType,
+            payment_type: normalizedPaymentType,
             payment_method: paymentMethod,
             payment_status: status,
             payment_date: paymentDate,
@@ -349,7 +373,7 @@ export async function POST(request: NextRequest) {
           client_id: resolvedClientId,
           lot_id: resolvedLotId,
           amount: paymentAmount,
-          payment_type: paymentType,
+          payment_type: normalizedPaymentType,
           payment_method: paymentMethod,
           payment_status: status,
           payment_date: paymentDate,
@@ -362,7 +386,11 @@ export async function POST(request: NextRequest) {
 
       if (paymentError || !insertedPayment) {
         console.error('[Cashier Walk-In API] Payment insert error:', paymentError)
-        return NextResponse.json({ success: false, error: 'Failed to record payment' }, { status: 500 })
+        const dbMessage =
+          (paymentError as any)?.message ||
+          (paymentError as any)?.details ||
+          'Failed to record payment (database error)'
+        return NextResponse.json({ success: false, error: dbMessage }, { status: 500 })
       }
 
       payment = insertedPayment
@@ -486,6 +514,10 @@ export async function POST(request: NextRequest) {
         emailLinks.push(`<p><a href="${contractUrl}" target="_blank" rel="noopener noreferrer">Download Contract of Ownership</a></p>`)
       }
 
+      const passwordNotice = newClientTempPassword
+        ? `<p>Your Client Portal account has been created. Your temporary password is: <strong>${newClientTempPassword}</strong>.<br/>For security, you will be asked to change this password on your first login.</p>`
+        : ''
+
       if (emailLinks.length > 0) {
         try {
           await sendEmail({
@@ -495,6 +527,7 @@ export async function POST(request: NextRequest) {
               <p>Hi ${resolvedClientName || clientProfile?.name || 'Client'},</p>
               <p>Thank you for your payment. You can access your documents below:</p>
               ${emailLinks.join('\n')}
+              ${passwordNotice}
               <p>Reference Number: <strong>${referenceNumber}</strong></p>
               <p>Thank you,<br/>Surigao Memorial Park</p>
             `

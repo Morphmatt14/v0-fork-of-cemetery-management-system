@@ -37,7 +37,7 @@ export async function GET(request: NextRequest) {
         processed_by,
         notes,
         clients(name, email, phone),
-        lots(lot_number, section)
+        lots(lot_number, section_id)
       `)
       .is('deleted_at', null)
 

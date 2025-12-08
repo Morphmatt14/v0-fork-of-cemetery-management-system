@@ -6,6 +6,13 @@
 
  const ALLOWED_PLAN_TYPES = ['full', 'monthly', 'annual', 'custom'] as const
 
+ function normalizeDateOnly(value?: string | null): string | undefined {
+   if (!value) return undefined
+   const d = new Date(value)
+   if (Number.isNaN(d.getTime())) return undefined
+   return d.toISOString().split('T')[0]
+ }
+
 interface InstallmentInput {
   dueDate: string
   amount: number
@@ -22,8 +29,12 @@ export async function POST(request: NextRequest) {
       startDate,
       endDate,
       installments,
-      notes
+      notes,
+      metadata
     } = await request.json()
+
+    const normalizedStartDate = normalizeDateOnly(startDate) || new Date().toISOString().split('T')[0]
+    const normalizedEndDate = endDate ? normalizeDateOnly(endDate) || null : null
 
     if (!clientId || !lotId || !planType || !totalAmount) {
       return NextResponse.json({ success: false, error: 'Missing required fields' }, { status: 400 })
@@ -74,9 +85,10 @@ export async function POST(request: NextRequest) {
         plan_type: planType,
         total_amount: totalAmount,
         down_payment: downPayment || null,
-        start_date: startDate || new Date().toISOString(),
-        end_date: endDate || null,
-        notes: notes || null
+        start_date: normalizedStartDate,
+        end_date: normalizedEndDate,
+        notes: notes || null,
+        metadata: metadata || null
       })
       .select()
       .single()
@@ -88,8 +100,6 @@ export async function POST(request: NextRequest) {
 
     const installmentPayload = validInstallments.map((inst) => ({
       plan_id: plan.id,
-      client_id: clientId,
-      lot_id: lotId,
       due_date: inst.dueDate,
       amount: inst.amount
     }))

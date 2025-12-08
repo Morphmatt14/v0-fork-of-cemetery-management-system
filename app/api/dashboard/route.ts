@@ -1,6 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { createClient } from '@supabase/supabase-js'
 
+export const dynamic = 'force-dynamic'
+
 // Initialize Supabase client with service role key to bypass RLS
 const supabase = createClient(
   process.env.NEXT_PUBLIC_SUPABASE_URL!,
@@ -95,6 +97,46 @@ export async function GET(request: NextRequest) {
         lot_type_label: lotTypeLabel,
       }
     })
+
+    // Group lots by owner to enrich client records with lot info and
+    // a reliable balance derived from their owned lots.
+    const lotsByOwner = new Map<string, any[]>()
+    for (const lot of lots as any[]) {
+      const ownerId = lot?.owner_id
+      if (!ownerId) continue
+      const key = String(ownerId)
+      if (!lotsByOwner.has(key)) {
+        lotsByOwner.set(key, [])
+      }
+      lotsByOwner.get(key)!.push(lot)
+    }
+
+    const normalizedClients = (clients as any[]).map((client) => {
+      const clientId = String(client.id)
+      const ownedLots = lotsByOwner.get(clientId) || []
+
+      const lotLabels = ownedLots
+        .map((lot: any) => lot?.lot_number || lot?.id)
+        .filter(Boolean)
+
+      const recomputedBalance = ownedLots.reduce((sum: number, lot: any) => {
+        const rawBalance = lot?.balance != null ? Number(lot.balance) : NaN
+        const rawPrice = lot?.price != null ? Number(lot.price) : NaN
+        const effective = Number.isFinite(rawBalance) && rawBalance > 0
+          ? rawBalance
+          : (Number.isFinite(rawPrice) ? rawPrice : 0)
+        return sum + (effective || 0)
+      }, 0)
+
+      const currentBalance = client.balance != null ? Number(client.balance) : 0
+      const finalBalance = recomputedBalance > 0 ? recomputedBalance : currentBalance || 0
+
+      return {
+        ...client,
+        lots: lotLabels,
+        balance: finalBalance,
+      }
+    })
     
     // Transform payments to include client name and format for employee dashboard
     const payments = rawPayments.map((payment: any) => ({
@@ -131,7 +173,7 @@ export async function GET(request: NextRequest) {
     const totalLots = normalizedLots.length
     const occupiedLots = normalizedLots.filter((lot: any) => lot.status === 'Occupied').length
     const availableLots = normalizedLots.filter((lot: any) => lot.status === 'Available').length
-    const totalClients = clients.length
+    const totalClients = normalizedClients.length
     
     // Calculate monthly revenue from payments
     const now = new Date()
@@ -169,7 +211,7 @@ export async function GET(request: NextRequest) {
       success: true,
       data: {
         lots: normalizedLots,
-        clients,
+        clients: normalizedClients,
         payments,
         burials,
         pendingInquiries: inquiries,

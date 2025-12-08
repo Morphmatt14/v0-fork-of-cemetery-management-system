@@ -83,6 +83,18 @@ const createEmptyClientForm = () => ({
   preferredPaymentSchedule: "monthly",
 })
 
+type PaymentScheduleType = "full" | "monthly" | "quarterly" | "yearly"
+
+interface DerivedPaymentPlan {
+  scheduleType: PaymentScheduleType
+  principal: number
+  interestRate: number
+  totalWithInterest: number
+  installmentCount: number
+  installmentAmount: number
+  firstDueDate: string | null
+}
+
 const paymentMethodOptions = [
   { value: "cash", label: "Cash" },
   { value: "check", label: "Check" },
@@ -194,6 +206,7 @@ type AvailableLotOption = {
   block?: string
   lotNumber: string
   lotType?: string
+  price?: number | null
   raw: any
 }
 
@@ -214,6 +227,7 @@ const getLotBlockLabel = (lot: any): string | undefined => {
     lot?.block,
     lot?.block_label,
     lot?.blockLabel,
+    lot?.block_id,
     lot?.block_number,
     lot?.blockNumber,
     lot?.section_block,
@@ -600,6 +614,7 @@ export default function EmployeeDashboard() {
   const [clients, setClients] = useState<any[]>([])
   const [payments, setPayments] = useState<any[]>([])
   const [burials, setBurials] = useState<any[]>([])
+  const [autoRemindersEnabled, setAutoRemindersEnabled] = useState(true)
 
   const clientStatusCounts = useMemo(() => {
     const counts = {
@@ -681,6 +696,7 @@ export default function EmployeeDashboard() {
     mapId: null, // To store the associated map ID if available
   })
   const [clientFormData, setClientFormData] = useState(createEmptyClientForm())
+  const [clientPlanPreview, setClientPlanPreview] = useState<DerivedPaymentPlan | null>(null)
   const [mapSectionOptions, setMapSectionOptions] = useState<string[]>([])
   const [mapLotOptions, setMapLotOptions] = useState<AvailableLotOption[]>([])
   const [isLoadingMapLots, setIsLoadingMapLots] = useState(false)
@@ -720,18 +736,7 @@ export default function EmployeeDashboard() {
 
   const isCreateClientDisabled =
     !clientFormData.name.trim() ||
-    !clientFormData.email.trim() ||
-    !clientFormData.password ||
-    clientFormData.password !== clientFormData.confirmPassword ||
-    clientFormData.password.length < 6 ||
-    !clientFormData.contractSection.trim() ||
-    !clientFormData.contractBlock.trim() ||
-    !clientFormData.contractLotNumber.trim() ||
-    !clientFormData.contractLotType.trim() ||
-    !clientFormData.selectedLotId.trim() ||
-    !clientFormData.contractSignedAt ||
-    !clientFormData.contractAuthorizedBy.trim() ||
-    !clientFormData.contractAuthorizedPosition.trim()
+    !clientFormData.email.trim()
 
   // Get real employee ID from authenticated user
   const getCurrentEmployeeInfo = (): EmployeeInfo | null => {
@@ -820,6 +825,7 @@ export default function EmployeeDashboard() {
             block: (lot as any).block || (lot as any).blockLabel || blockId,
             lotNumber,
             lotType: normalizedLotType,
+            price: typeof (lot as any).price === "number" ? (lot as any).price : null,
             raw: { ...lot, mapName },
           })
         })
@@ -847,18 +853,9 @@ export default function EmployeeDashboard() {
         return
       }
 
-      const updatedClients = clients.filter((c: any) => c.id !== client.id)
-      setClients(updatedClients)
-
-      const updatedDashboardData = {
-        ...dashboardData,
-        clients: updatedClients,
-        stats: {
-          ...dashboardData.stats,
-          totalClients: updatedClients.length,
-        },
-      }
-      setDashboardData(updatedDashboardData)
+      // After a successful delete, reload dashboard data from the server so the
+      // Registered Clients list always reflects the real database state.
+      await refreshDashboard()
 
       toast({
         title: "Client Deleted",
@@ -1121,6 +1118,23 @@ export default function EmployeeDashboard() {
   useEffect(() => {
     if (typeof window === "undefined") return
 
+    const stored = localStorage.getItem("employeeAutoRemindersEnabled")
+    if (stored === "false") {
+      setAutoRemindersEnabled(false)
+    }
+  }, [])
+
+  useEffect(() => {
+    if (typeof window === "undefined") return
+    localStorage.setItem(
+      "employeeAutoRemindersEnabled",
+      autoRemindersEnabled ? "true" : "false"
+    )
+  }, [autoRemindersEnabled])
+
+  useEffect(() => {
+    if (typeof window === "undefined") return
+
     let isRunning = false
 
     const tick = async () => {
@@ -1142,6 +1156,10 @@ export default function EmployeeDashboard() {
       }
     }
 
+    if (!autoRemindersEnabled) {
+      return
+    }
+
     const intervalMs = 5 * 60 * 1000
     const intervalId = window.setInterval(tick, intervalMs)
 
@@ -1150,10 +1168,12 @@ export default function EmployeeDashboard() {
     return () => {
       window.clearInterval(intervalId)
     }
-  }, [])
+  }, [autoRemindersEnabled])
 
   useEffect(() => {
     if (typeof window === "undefined") return
+
+    if (!autoRemindersEnabled) return
 
     const demoClients = (clients || []).filter((client: any) => {
       const schedule = client?.preferred_payment_schedule || client?.preferredPaymentSchedule
@@ -1201,7 +1221,7 @@ export default function EmployeeDashboard() {
     return () => {
       window.clearInterval(intervalId)
     }
-  }, [clients])
+  }, [clients, autoRemindersEnabled])
 
   const handleViewMessage = (msg: Message) => {
     setSelectedMessage(msg)
@@ -1363,10 +1383,10 @@ export default function EmployeeDashboard() {
       return
     }
 
-    if (!clientFormData.email || !clientFormData.password || !clientFormData.confirmPassword) {
+    if (!clientFormData.email) {
       toast({
         title: "Missing Required Fields",
-        description: "Email and password are required to create a client account.",
+        description: "Email is required to create a client account.",
         variant: "destructive",
       })
       return
@@ -1394,25 +1414,8 @@ export default function EmployeeDashboard() {
       return
     }
 
-    // Validate password match
-    if (clientFormData.password !== clientFormData.confirmPassword) {
-      toast({
-        title: "Password Mismatch",
-        description: "Password and confirm password do not match.",
-        variant: "destructive",
-      })
-      return
-    }
-
-    // Validate password strength (minimum 6 characters)
-    if (clientFormData.password.length < 6) {
-      toast({
-        title: "Weak Password",
-        description: "Password must be at least 6 characters long.",
-        variant: "destructive",
-      })
-      return
-    }
+    // Password is no longer collected from employees; a secure temporary
+    // password will be generated server-side and sent to the client.
 
     const requiredContractFields = [
       { value: clientFormData.contractSection.trim(), label: 'Section' },
@@ -1433,6 +1436,16 @@ export default function EmployeeDashboard() {
       })
       return
     }
+
+    if (!clientFormData.selectedLotId || !isValidUUID(clientFormData.selectedLotId)) {
+      toast({
+        title: 'Lot selection required',
+        description: 'Please select a valid available lot from the dropdown before creating the client account.',
+        variant: 'destructive',
+      })
+      return
+    }
+
     try {
       // Prepare client data for database (only use fields that exist in schema)
       // Note: clients table uses email for login, not username
@@ -1442,7 +1455,6 @@ export default function EmployeeDashboard() {
         phone: clientFormData.phone,
         address: clientFormData.address,
         status: "inactive", // Start as inactive until cashier processes first payment
-        password_hash: clientFormData.password, // Will be hashed in API
         balance: 0,
         contract_section: clientFormData.contractSection,
         contract_block: clientFormData.contractBlock,
@@ -1512,24 +1524,24 @@ export default function EmployeeDashboard() {
 
         if (response.success && response.data) {
           // Update local state with new client
-          const updatedClients = [...clients, response.data]
-          setClients(updatedClients)
+          await refreshDashboard()
 
-          // Update dashboardData
-          const updatedDashboardData = {
-            ...dashboardData,
-            clients: updatedClients,
-            stats: {
-              ...dashboardData.stats,
-              totalClients: updatedClients.length
-            }
+          const createdClient = response.data
+          const reservedLot = createdClient.reserved_lot
+
+          if (reservedLot && clientPlanPreview) {
+            toast({
+              title: "Client Account Created ✅",
+              description:
+                `${clientFormData.name} has been added with a reserved lot and an initial pending payment has been sent to the cashier queue. A detailed payment plan can be configured later from the cashier or admin portal if needed.`,
+            })
+          } else {
+            toast({
+              title: "Client Account Created ✅",
+              description:
+                `${clientFormData.name} has been added as a pending client and a pending payment has been sent to the cashier queue. Their portal access will be activated after the cashier records their first payment.`,
+            })
           }
-          setDashboardData(updatedDashboardData)
-
-          toast({
-            title: "Client Account Created ✅",
-            description: `${clientFormData.name} has been added as a pending client. Their portal access will be activated after the cashier records their first payment.`,
-          })
         } else {
           toast({
             title: "Creation Failed",
@@ -2958,23 +2970,29 @@ export default function EmployeeDashboard() {
       options.push(option)
     }
 
-    dashboardLots
-      .filter(lotIsAvailable)
-      .forEach((lot: any) => {
-        const lotNumber = getLotNumberLabel(lot)
-        if (!lotNumber) return
-        pushOption({
-          id: lot.id || lot.lot_id || lotNumber,
-          section: getLotSectionLabel(lot),
-          block: getLotBlockLabel(lot),
-          lotNumber,
-          lotType: getLotTypeLabel(lot),
-          raw: lot,
-        })
-      })
-
+    // 1) Start with map-based lots. mapLotOptions already only includes
+    //    visually vacant lots (not reserved/occupied), so these are safe
+    //    to present for new client assignment.
     mapLotOptions.forEach((option) => {
       pushOption(option)
+    })
+
+    // 2) Add any additional available lots from the dashboard lots table
+    //    that are not already covered by mapLotOptions (fallback source).
+    dashboardLots.forEach((lot: any) => {
+      if (!lotIsAvailable(lot)) return
+      const lotNumber = getLotNumberLabel(lot)
+      if (!lotNumber) return
+
+      pushOption({
+        id: lot.id || lot.lot_id || lotNumber,
+        section: getLotSectionLabel(lot),
+        block: getLotBlockLabel(lot),
+        lotNumber,
+        lotType: getLotTypeLabel(lot),
+        price: typeof lot.price === "number" ? lot.price : Number(lot.balance) || null,
+        raw: lot,
+      })
     })
 
     return options
@@ -3072,6 +3090,65 @@ export default function EmployeeDashboard() {
     }
     return ''
   }, [lotNumberOptions, clientFormData.selectedLotId, clientFormData.contractLotNumber])
+
+  useEffect(() => {
+    const activeLot = lotNumberOptions.find((option) => option.id === clientFormData.selectedLotId)
+    const principal = activeLot && typeof activeLot.price === "number" ? activeLot.price : 0
+    if (!activeLot || !principal || !clientFormData.contractSignedAt) {
+      setClientPlanPreview(null)
+      return
+    }
+
+    let scheduleType: PaymentScheduleType = "monthly"
+    if (clientFormData.preferredPaymentSchedule === "full") scheduleType = "full"
+    else if (clientFormData.preferredPaymentSchedule === "quarterly") scheduleType = "quarterly"
+    else if (clientFormData.preferredPaymentSchedule === "yearly") scheduleType = "yearly"
+    else scheduleType = "monthly"
+
+    let interestRate = 0
+    let installmentCount = 1
+
+    if (scheduleType === "full") {
+      interestRate = 0
+      installmentCount = 1
+    } else if (scheduleType === "yearly") {
+      interestRate = 0.05
+      installmentCount = 1
+    } else if (scheduleType === "quarterly") {
+      interestRate = 0.08
+      installmentCount = 4
+    } else {
+      interestRate = 0.1
+      installmentCount = 12
+    }
+
+    const totalWithInterest = principal * (1 + interestRate)
+    const rawInstallment = totalWithInterest / installmentCount
+    const installmentAmount = Math.round(rawInstallment * 100) / 100
+
+    const signedAtDate = new Date(clientFormData.contractSignedAt)
+    let firstDue = new Date(signedAtDate)
+    if (scheduleType === "monthly") {
+      firstDue.setMonth(firstDue.getMonth() + 1)
+    } else if (scheduleType === "quarterly") {
+      firstDue.setMonth(firstDue.getMonth() + 3)
+    } else if (scheduleType === "yearly") {
+      firstDue.setFullYear(firstDue.getFullYear() + 1)
+    }
+    const firstDueDate = scheduleType === "full"
+      ? signedAtDate.toISOString().split("T")[0]
+      : firstDue.toISOString().split("T")[0]
+
+    setClientPlanPreview({
+      scheduleType,
+      principal,
+      interestRate,
+      totalWithInterest,
+      installmentCount,
+      installmentAmount,
+      firstDueDate,
+    })
+  }, [clientFormData.selectedLotId, clientFormData.contractSignedAt, clientFormData.preferredPaymentSchedule, lotNumberOptions])
 
   const handleSelectContractSection = (value: string) => {
     if (value === CLEAR_SELECTION_VALUE) {
@@ -3285,6 +3362,14 @@ export default function EmployeeDashboard() {
       const approvalCheck = await checkApprovalRequired('payment_update');
 
       if (approvalCheck.required) {
+        if (!currentEmployeeId) {
+          toast({
+            title: "Missing employee context",
+            description: "Please sign in again before submitting payment updates for approval.",
+            variant: "destructive",
+          })
+          return
+        }
         // Submit for approval workflow
         const approvalRequest = {
           action_type: 'payment_update' as const,
@@ -3453,6 +3538,9 @@ export default function EmployeeDashboard() {
             </TabsTrigger>
             <TabsTrigger value="clients" className="px-2 sm:px-4">
               Clients
+            </TabsTrigger>
+            <TabsTrigger value="payments" className="px-2 sm:px-4">
+              Payments
             </TabsTrigger>
             <TabsTrigger value="approvals" className="px-2 sm:px-4 relative">
               Approvals
@@ -4007,42 +4095,6 @@ export default function EmployeeDashboard() {
                         Client Portal Login Credentials
                       </h3>
                     </div>
-                    <div className="space-y-2">
-                      <Label htmlFor="client-username">Username <span className="text-red-500">*</span></Label>
-                      <Input
-                        id="client-username"
-                        placeholder="juandc"
-                        value={clientFormData.username}
-                        onChange={(e) => setClientFormData({ ...clientFormData, username: e.target.value })}
-                        required
-                      />
-                    </div>
-                    <div className="space-y-2">
-                      <Label htmlFor="client-password">Password <span className="text-red-500">*</span></Label>
-                      <Input
-                        id="client-password"
-                        type="password"
-                        placeholder="••••••••"
-                        value={clientFormData.password}
-                        onChange={(e) => setClientFormData({ ...clientFormData, password: e.target.value })}
-                        required
-                      />
-                    </div>
-                    <div className="col-span-1 sm:col-span-2 space-y-2">
-                      <Label htmlFor="client-confirm-password">Confirm Password <span className="text-red-500">*</span></Label>
-                      <Input
-                        id="client-confirm-password"
-                        type="password"
-                        placeholder="••••••••"
-                        value={clientFormData.confirmPassword}
-                        onChange={(e) => setClientFormData({ ...clientFormData, confirmPassword: e.target.value })}
-                        required
-                      />
-                      {clientFormData.password && clientFormData.confirmPassword && clientFormData.password !== clientFormData.confirmPassword && (
-                        <p className="text-xs text-red-500">Passwords do not match</p>
-                      )}
-                    </div>
-
                     {/* Personal Information Section */}
                     <div className="col-span-1 sm:col-span-2 mt-4">
                       <h3 className="text-sm font-semibold text-gray-700 mb-3">Personal Information</h3>
@@ -4149,7 +4201,6 @@ export default function EmployeeDashboard() {
                       <Select
                         value={clientFormData.contractBlock || ''}
                         onValueChange={handleSelectContractBlock}
-                        disabled={blockOptions.length === 0}
                       >
                         <SelectTrigger id="contract-block">
                           <SelectValue placeholder={blockOptions.length ? "Select block" : "Select section first"} />
@@ -4174,7 +4225,6 @@ export default function EmployeeDashboard() {
                       <Select
                         value={selectedLotOptionValue || ''}
                         onValueChange={handleSelectContractLotNumber}
-                        disabled={lotNumberOptions.length === 0}
                       >
                         <SelectTrigger id="contract-lot-number">
                           <SelectValue placeholder={lotNumberOptions.length ? "Select lot" : "Select block first"} />
@@ -4199,7 +4249,6 @@ export default function EmployeeDashboard() {
                       <Select
                         value={clientFormData.contractLotType || ''}
                         onValueChange={handleSelectContractLotType}
-                        disabled={lotTypeOptions.length === 0}
                       >
                         <SelectTrigger id="contract-lot-type">
                           <SelectValue placeholder={lotTypeOptions.length ? "Select lot type" : "Select section first"} />
@@ -4241,6 +4290,46 @@ export default function EmployeeDashboard() {
                         ))}
                       </div>
                     </div>
+                    {clientPlanPreview && (
+                      <div className="col-span-1 sm:col-span-2 mt-2">
+                        <Card className="border-dashed">
+                          <CardHeader className="pb-2">
+                            <CardTitle className="text-sm">Payment Plan Preview</CardTitle>
+                            <CardDescription className="text-xs">
+                              This preview is based on the selected lot price, schedule, and contract date.
+                            </CardDescription>
+                          </CardHeader>
+                          <CardContent className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs">
+                            <div>
+                              <p className="font-semibold">Principal Lot Price</p>
+                              <p>₱{formatCurrency(clientPlanPreview.principal)}</p>
+                            </div>
+                            <div>
+                              <p className="font-semibold">Interest Rate</p>
+                              <p>{(clientPlanPreview.interestRate * 100).toFixed(1)}%</p>
+                            </div>
+                            <div>
+                              <p className="font-semibold">Total with Interest</p>
+                              <p>₱{formatCurrency(clientPlanPreview.totalWithInterest)}</p>
+                            </div>
+                            <div>
+                              <p className="font-semibold">Installments</p>
+                              <p>
+                                {clientPlanPreview.installmentCount} × ₱{formatCurrency(clientPlanPreview.installmentAmount)}
+                              </p>
+                            </div>
+                            <div>
+                              <p className="font-semibold">First Due Date</p>
+                              <p>{clientPlanPreview.firstDueDate}</p>
+                            </div>
+                            <div>
+                              <p className="font-semibold">Plan Type</p>
+                              <p className="capitalize">{clientPlanPreview.scheduleType}</p>
+                            </div>
+                          </CardContent>
+                        </Card>
+                      </div>
+                    )}
                     <div className="space-y-2">
                       <Label>Payment Schedule</Label>
                       <div className="flex flex-wrap gap-2">
@@ -4644,9 +4733,9 @@ export default function EmployeeDashboard() {
                 <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-4">
                   <div>
                     <CardTitle>Payment Management</CardTitle>
-                    <CardDescription>Monitor client payments and update status after receiving payment</CardDescription>
+                    <CardDescription>Monitor client balances and access payment documents</CardDescription>
                   </div>
-                  <div className="flex gap-2">
+                  <div className="flex flex-wrap gap-2 justify-end">
                     <Button
                       variant="outline"
                       size="sm"
@@ -4656,6 +4745,15 @@ export default function EmployeeDashboard() {
                     >
                       <RefreshCw className={`h-4 w-4 ${isLoading ? 'animate-spin' : ''}`} />
                       Refresh
+                    </Button>
+                    <Button
+                      variant={autoRemindersEnabled ? "default" : "outline"}
+                      size="sm"
+                      onClick={() => setAutoRemindersEnabled((prev) => !prev)}
+                      className="flex items-center gap-2"
+                    >
+                      <Mail className="h-4 w-4" />
+                      {autoRemindersEnabled ? "Auto Emails: ON" : "Auto Emails: OFF"}
                     </Button>
                     <div className="relative">
                       <Search className="absolute left-3 top-3 h-4 w-4 text-gray-400" />
@@ -4733,7 +4831,9 @@ export default function EmployeeDashboard() {
                         <th className="px-6 py-3 bg-gray-50 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">
                           Status
                         </th>
-                        <th className="px-6 py-3 bg-gray-50"></th>
+                        <th className="px-6 py-3 bg-gray-50 text-right text-xs font-medium text-gray-500 uppercase tracking-wider">
+                          Documents
+                        </th>
                       </tr>
                     </thead>
                     <tbody className="bg-white divide-y divide-gray-200">
@@ -4773,19 +4873,50 @@ export default function EmployeeDashboard() {
                             </Badge>
                           </td>
                           <td className="px-6 py-4 whitespace-nowrap text-right">
-                            <Button
-                              variant="outline"
-                              size="sm"
-                              onClick={() => {
-                                setSelectedPayment(payment)
-                                setNewPaymentStatus(payment.status)
-                                setIsUpdatePaymentStatusOpen(true)
-                              }}
-                              title="Update payment status"
-                              className={payment.status === "Pending" ? "border-green-600 text-green-600 hover:bg-green-50" : ""}
-                            >
-                              {payment.status === "Pending" ? "Confirm Payment" : "Update Status"}
-                            </Button>
+                            <div className="flex flex-wrap gap-2 justify-end">
+                              {payment.contract_pdf_url && (
+                                <Button variant="outline" size="sm" asChild>
+                                  <a
+                                    href={payment.contract_pdf_url}
+                                    target="_blank"
+                                    rel="noopener noreferrer"
+                                    className="flex items-center gap-1"
+                                  >
+                                    <Download className="h-4 w-4" />
+                                    Contract
+                                  </a>
+                                </Button>
+                              )}
+                              {payment.invoice_pdf_url && (
+                                <Button variant="outline" size="sm" asChild>
+                                  <a
+                                    href={payment.invoice_pdf_url}
+                                    target="_blank"
+                                    rel="noopener noreferrer"
+                                    className="flex items-center gap-1"
+                                  >
+                                    <Download className="h-4 w-4" />
+                                    Invoice
+                                  </a>
+                                </Button>
+                              )}
+                              {payment.receipt_pdf_url && (
+                                <Button variant="outline" size="sm" asChild>
+                                  <a
+                                    href={payment.receipt_pdf_url}
+                                    target="_blank"
+                                    rel="noopener noreferrer"
+                                    className="flex items-center gap-1"
+                                  >
+                                    <Download className="h-4 w-4" />
+                                    Receipt
+                                  </a>
+                                </Button>
+                              )}
+                              {!payment.contract_pdf_url && !payment.invoice_pdf_url && !payment.receipt_pdf_url && (
+                                <span className="text-xs text-gray-400">No documents</span>
+                              )}
+                            </div>
                           </td>
                         </tr>
                       ))}

@@ -256,7 +256,8 @@ function ClientDashboardContent() {
         memberSince: data.profile.created_at,
         lots: data.lots || [],
         payments: data.payments || [],
-        notifications: data.notifications || []
+        notifications: data.notifications || [],
+        paymentPlans: data.paymentPlans || []
       })
 
       setInquiries(data.requests || [])

@@ -30,8 +30,13 @@ const DEFAULT_TERMS = [
   'Transferability. The grantee may transfer rights subject to full settlement of obligations and prior approval from the grantor.',
   'Non-Ownership of Land. This certificate grants perpetual right of internment, not ownership of land.',
   'Maintenance and Improvements. Improvements must comply with cemetery standards and require approval.',
-  'Payments and Obligations. All balances, dues, and related fees must be settled promptly.',
-  'Cancellation. The grantor reserves the right to revoke this certificate for non-compliance or unpaid obligations.'
+  'Payments and Obligations. All balances, dues, and related fees must be settled promptly. Overdue payments may incur late fees and interest of up to two percent (2%) per month on the unpaid balance, plus any applicable administrative penalties as determined by Surigao Memorial Park, Inc.',
+  'Cancellation. The grantor reserves the right to revoke this certificate for non-compliance or unpaid obligations.',
+  'Payment & Dues. The GRANTEE agrees to comply with the scheduled payments indicated in this contract. Overdue payments may incur corresponding penalties as determined by Surigao Memorial Park, Inc.',
+  'Lifetime Payment Clause. If the GRANTEE avails Lifetime Payment, this contract shall serve as proof of full settlement. No annual or quarterly dues shall apply.',
+  'Refunds & Cancellations. Payments made are non-refundable except as required by law.',
+  'Loss of Certificate. Lost or damaged certificates may be replaced upon verification and payment of applicable fees.',
+  'Delinquent Accounts & Non-Payment. Accounts with payments overdue by three (3) months or more may be marked delinquent. The cemetery may send formal reminders, assess late fees and interest, temporarily suspend burial or transfer rights, and, in cases of long-term non-payment, cancel the contract and revert rights to the cemetery in accordance with this contract and applicable law. Existing burials are not disturbed; however, future burials or marker installations may be withheld until obligations are settled.'
 ]
 
 export async function generateOwnershipCertificatePdfBuffer(context: OwnershipCertificateContext) {

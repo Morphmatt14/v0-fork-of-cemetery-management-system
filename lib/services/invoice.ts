@@ -160,9 +160,9 @@ export async function generateInvoicePdfBuffer(context: InvoiceContext) {
     })
     doc.on('error', (err: Error) => reject(err))
 
-    doc.fontSize(20).text('SAN MIGUEL PLAN INC.', { align: 'center' })
+    doc.fontSize(20).text('SURIGAO MEMORIAL PARK', { align: 'center' })
     doc.moveDown(0.5)
-    doc.fontSize(12).text('Cemetery Management Division', { align: 'center' })
+    doc.fontSize(12).text('Official Payment Plan Invoice & Agreement', { align: 'center' })
     doc.moveDown(1)
 
     doc.fontSize(16).text('Invoice / Payment Agreement', { underline: true })
@@ -206,7 +206,33 @@ export async function generateInvoicePdfBuffer(context: InvoiceContext) {
     doc.fontSize(12)
     doc.text('Agreement:', { underline: true })
     doc.text(
-      'By accepting this invoice, the client acknowledges and agrees to the terms of the lot purchase and payment plan described above. Payments must be made on or before the indicated due dates. Late payments may incur penalties or result in plan cancellation per company policy.'
+      'By accepting this invoice, the client acknowledges and agrees to the terms of the lot purchase and payment plan described above. Payments must be made on or before the indicated due dates.'
+    )
+
+    doc.moveDown(0.5)
+    doc.text('Payment & Dues:')
+    doc.text(
+      'The GRANTEE agrees to comply with the scheduled payments indicated in this contract. Overdue payments may incur late fees and interest of up to two percent (2%) per month on the unpaid balance, plus any applicable administrative penalties as determined by Surigao Memorial Park, Inc.'
+    )
+
+    doc.moveDown(0.5)
+    doc.text('Lifetime Payment Clause:')
+    doc.text(
+      'If the GRANTEE avails Lifetime Payment, this contract shall serve as proof of full settlement. No annual or quarterly dues shall apply.'
+    )
+
+    doc.moveDown(0.5)
+    doc.text('Refunds & Cancellations:')
+    doc.text('Payments made are non-refundable except as required by law.')
+
+    doc.moveDown(0.5)
+    doc.text('Loss of Certificate:')
+    doc.text('Lost or damaged certificates may be replaced upon verification and payment of applicable fees.')
+
+    doc.moveDown(0.5)
+    doc.text('Delinquent Accounts & Non-Payment:')
+    doc.text(
+      'Accounts with payments overdue by three (3) months or more may be marked delinquent. The cemetery may send formal reminders, assess late fees and interest, temporarily suspend burial or transfer rights, and, in cases of long-term non-payment, cancel the contract and revert rights to the cemetery in accordance with this contract and applicable law. Existing burials are not disturbed; however, future burials or marker installations may be withheld until obligations are settled.'
     )
 
     doc.moveDown(2)
@@ -218,7 +244,7 @@ export async function generateInvoicePdfBuffer(context: InvoiceContext) {
     doc.text('Date: ____________________')
 
     doc.moveDown(2)
-    doc.fontSize(10).text('Thank you for trusting San Miguel Plan Inc. Please keep this invoice for your records.', {
+    doc.fontSize(10).text('Thank you for trusting Surigao Memorial Park. Please keep this invoice for your records.', {
       align: 'center'
     })
 

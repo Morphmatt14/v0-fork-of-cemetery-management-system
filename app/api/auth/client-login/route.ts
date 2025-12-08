@@ -71,6 +71,8 @@ export async function POST(request: NextRequest) {
     // Return client data (without password_hash)
     const { password_hash: _, ...clientData } = client
 
+    const mustChangePassword = Boolean(client.must_change_password)
+
     return NextResponse.json({
       success: true,
       user: {
@@ -80,7 +82,10 @@ export async function POST(request: NextRequest) {
         phone: client.phone,
         ...clientData
       },
-      message: 'Login successful'
+      mustChangePassword,
+      message: mustChangePassword
+        ? 'Login successful, password change required.'
+        : 'Login successful'
     })
 
   } catch (error: any) {
