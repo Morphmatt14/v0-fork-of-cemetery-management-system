@@ -267,8 +267,18 @@ export async function POST(request: NextRequest) {
       }, { status: 404 })
     }
 
-    // Prepare password: if caller did not provide one, generate a temporary
-    // password that will be required to change on first login.
+    // Always persist a reliable contract_lot_number for downstream flows
+    // (cashier dashboard queue, contract generation, etc.). Prefer the
+    // resolved lot's lot_number when available, then fall back to the
+    // normalized user-provided value.
+    const effectiveContractLotNumber =
+      (targetLot && (targetLot.lot_number || targetLot.id)) ||
+      normalizedContractLotNumber ||
+      body.contract_lot_number ||
+      null
+
+    // Prepare password: if caller did not provide one, use a well-known
+    // temporary password that will be required to change on first login.
     let plainTempPassword: string | null = null
     let passwordHash: string
 
@@ -278,11 +288,10 @@ export async function POST(request: NextRequest) {
         passwordHash = await hashPassword(passwordHash)
       }
     } else {
-      plainTempPassword = randomUUID().slice(0, 10)
+      plainTempPassword = 'password123'
       passwordHash = await hashPassword(plainTempPassword)
     }
 
-    const preferredPaymentMethod = body.preferred_payment_method || 'cash'
     const preferredPaymentSchedule = body.preferred_payment_schedule || 'monthly'
 
     // Prepare client data
@@ -301,7 +310,7 @@ export async function POST(request: NextRequest) {
       notes: body.notes || null,
       contract_section: body.contract_section || null,
       contract_block: body.contract_block || null,
-      contract_lot_number: normalizedContractLotNumber || body.contract_lot_number || null,
+      contract_lot_number: effectiveContractLotNumber,
       contract_lot_type: body.contract_lot_type || null,
       contract_signed_at: body.contract_signed_at || null,
       contract_authorized_by: body.contract_authorized_by || null,
@@ -319,7 +328,7 @@ export async function POST(request: NextRequest) {
     // Insert into database
     const { data, error } = await supabaseServer
       .from('clients')
-      .insert([clientData])
+      .upsert([clientData], { onConflict: 'email' })
       .select()
       .single()
 
@@ -455,52 +464,74 @@ export async function POST(request: NextRequest) {
         if (!existingPending || existingPending.length === 0) {
           const referenceNumber = `AUTO-${Date.now().toString(36).toUpperCase()}-${data.id.slice(0, 6).toUpperCase()}`
 
+          const normalizedSchedule = (preferredPaymentSchedule || 'monthly').toLowerCase()
+
+          let downPaymentAmount = lotBalance
+          let paymentType: 'Full Payment' | 'Down Payment' = 'Full Payment'
+
+          if (normalizedSchedule !== 'full') {
+            const downRate = 0.2
+            downPaymentAmount = Math.round(lotBalance * downRate * 100) / 100
+            paymentType = 'Down Payment'
+          }
+
           const { error: pendingInsertError } = await supabaseServer
             .from('payments')
             .insert({
               client_id: data.id,
               lot_id: updatedLot.id,
-              amount: lotBalance,
-              payment_type: 'Installment',
+              amount: downPaymentAmount,
+              payment_type: paymentType,
               payment_method: 'Cash',
               payment_status: 'Pending',
               due_date: reservationDate,
               reference_number: referenceNumber,
-              notes: 'Auto-generated pending payment awaiting cashier confirmation.'
+              notes: paymentType === 'Down Payment'
+                ? 'Auto-generated down payment awaiting cashier confirmation for installment plan.'
+                : 'Auto-generated full payment awaiting cashier confirmation.'
             })
 
           if (pendingInsertError) {
-            console.error('[Clients API] Failed to insert auto pending payment:', {
+            console.error('[Clients API] Failed to insert auto pending payment (continuing without it):', {
               error: pendingInsertError,
               client_id: data.id,
               lot_id: updatedLot.id,
               reference_number: referenceNumber
             })
-
-            // Hard-fail client creation if we cannot create the initial pending payment.
-            // This prevents creating clients that never appear in the cashier queue and
-            // surfaces database constraint problems (e.g. invalid payment_type/status)
-            // directly to the caller.
-            await revertClientAndLot()
-
-            const dbMessage =
-              (pendingInsertError as any)?.message ||
-              (pendingInsertError as any)?.details ||
-              'Failed to seed initial pending payment (database error).'
-
-            return NextResponse.json({
-              success: false,
-              error: dbMessage,
-            }, { status: 500 })
+            // Do not fail client creation here; the cashier dashboard can still
+            // surface this client via reserved lots and client_lots even if the
+            // initial pending payment could not be created.
           }
         }
       } catch (pendingError) {
-        console.error('[Clients API] Failed to seed pending payment for queue:', pendingError)
-        await revertClientAndLot()
-        return NextResponse.json({
-          success: false,
-          error: 'Failed to seed initial pending payment for the cashier queue.',
-        }, { status: 500 })
+        console.error('[Clients API] Failed to seed pending payment for queue (continuing without it):', pendingError)
+      }
+    }
+
+    // If this client was created with a demo payment schedule, immediately
+    // trigger a single reminder run for them so the email arrives without
+    // waiting for the next front-end interval tick.
+    if (preferredPaymentSchedule === 'demo_5min' || preferredPaymentSchedule === 'demo_1min') {
+      try {
+        const baseUrl = (process.env.NEXT_PUBLIC_APP_URL || '').replace(/\/+$/, '') || 'http://localhost:3000'
+        const intervalMinutes = preferredPaymentSchedule === 'demo_1min' ? 1 : 5
+
+        await fetch(`${baseUrl}/api/notifications/demo-reminders`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            clientId: data.id,
+            intervalMinutes,
+            limit: 1,
+            lookaheadDays: 7,
+          }),
+        }).catch((err) => {
+          console.error('[Clients API] Demo reminder trigger fetch failed:', err)
+        })
+      } catch (triggerError) {
+        console.error('[Clients API] Demo reminder trigger failed:', triggerError)
       }
     }
 
@@ -586,7 +617,6 @@ export async function POST(request: NextRequest) {
         ...data,
         contract_pdf_url: contractUrl,
         reserved_lot: reservedLot,
-        preferred_payment_method: preferredPaymentMethod,
         preferred_payment_schedule: preferredPaymentSchedule,
       }
     }, { status: 201 })

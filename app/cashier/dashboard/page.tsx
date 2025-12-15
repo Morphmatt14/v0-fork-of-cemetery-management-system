@@ -173,6 +173,16 @@ export default function CashierDashboardPage() {
     }))
   }, [data?.processedPayments])
 
+  const visibleQueue = useMemo(() => {
+    if (!data?.queue) return []
+
+    return [...data.queue].sort((a: any, b: any) => {
+      const aTime = new Date(a.created_at || a.due_date || a.payment_date || 0).getTime()
+      const bTime = new Date(b.created_at || b.due_date || b.payment_date || 0).getTime()
+      return bTime - aTime
+    })
+  }, [data?.queue])
+
   const handleLogout = () => {
     localStorage.removeItem("cashierSession")
     localStorage.removeItem("currentUser")
@@ -180,7 +190,40 @@ export default function CashierDashboardPage() {
   }
 
   const openAcceptPaymentDialog = (prefill?: any) => {
-    const baseAmount = Number(prefill?.amount) || 0
+    const isSyntheticSource =
+      prefill &&
+      typeof prefill.id === "string" &&
+      (prefill.id.startsWith("client-pending-") || prefill.id.startsWith("synthetic-"))
+
+    let baseAmount = Number(prefill?.amount)
+
+    if (!Number.isFinite(baseAmount)) {
+      baseAmount = 0
+    }
+
+    // Derive a sensible default from the linked lot. For synthetic or
+    // zero-amount entries, use a 20% down payment for installment-like
+    // payments so the cashier never has to manually compute the initial
+    // amount for newly created clients.
+    let lotBalance = 0
+    if (prefill?.lots) {
+      const lotInfo = prefill.lots as any
+      lotBalance =
+        typeof lotInfo.balance === "number" && lotInfo.balance > 0
+          ? lotInfo.balance
+          : Number(lotInfo.price) || 0
+    }
+
+    if ((isSyntheticSource || !baseAmount) && lotBalance > 0) {
+      const type = (prefill?.payment_type || "").toLowerCase()
+      const isInstallmentLike = type === "installment" || type === "down payment"
+      const downRate = 0.2
+
+      baseAmount = isInstallmentLike
+        ? Math.round(lotBalance * downRate * 100) / 100
+        : lotBalance
+    }
+
     const status = (prefill?.payment_status || "").toLowerCase()
     const isOverdue = status === "overdue"
 
@@ -219,7 +262,10 @@ export default function CashierDashboardPage() {
       clientEmail: prefill?.clients?.email || "",
       lotId: prefill?.lot_id || "",
       amount: finalAmount ? finalAmount.toString() : baseAmount.toString() || "",
-      paymentType: prefill?.payment_type || "Walk-in Payment",
+      paymentType:
+        isSyntheticSource || (!prefill?.amount && prefill?.lots)
+          ? "Down Payment"
+          : prefill?.payment_type || "Walk-in Payment",
       paymentMethod: prefill?.payment_method || "Cash",
       // When the cashier opens this dialog (especially from the queue),
       // default to marking the payment as Completed so that confirming it
@@ -367,7 +413,19 @@ export default function CashierDashboardPage() {
     }
 
     const trimmedLotId = paymentForm.lotId.trim()
-    if (!trimmedLotId) {
+
+    // For synthetic queue entries (e.g. client-pending-* or synthetic-*), the
+    // backend can resolve the clients primary lot via client_lots when a
+    // valid clientId is provided. In those cases we do not force the cashier to
+    // manually enter a lot ID.
+    const hasSyntheticSource =
+      typeof paymentForm.sourcePaymentId === "string" &&
+      (paymentForm.sourcePaymentId.startsWith("client-pending-") ||
+        paymentForm.sourcePaymentId.startsWith("synthetic-"))
+
+    const requiresExplicitLotId = !hasSyntheticSource
+
+    if (requiresExplicitLotId && !trimmedLotId) {
       toast({
         title: "Lot required",
         description: "Select a lot before recording the payment.",
@@ -527,14 +585,14 @@ export default function CashierDashboardPage() {
                 </TableRow>
               </TableHeader>
               <TableBody>
-                {data.queue.length === 0 ? (
+                {visibleQueue.length === 0 ? (
                   <TableRow>
                     <TableCell colSpan={6} className="text-center text-muted-foreground">
                       No pending payments in queue.
                     </TableCell>
                   </TableRow>
                 ) : (
-                  data.queue.map((payment) => (
+                  visibleQueue.map((payment) => (
                     <TableRow key={payment.id}>
                       <TableCell>
                         <div className="font-medium">{payment.clients?.name || "Walk-in"}</div>

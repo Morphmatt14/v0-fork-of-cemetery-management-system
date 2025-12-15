@@ -93,13 +93,14 @@ interface DerivedPaymentPlan {
   installmentCount: number
   installmentAmount: number
   firstDueDate: string | null
+  downPayment: number
+  remainingBalance: number
 }
 
 const paymentMethodOptions = [
   { value: "cash", label: "Cash" },
   { value: "check", label: "Check" },
   { value: "bank_transfer", label: "Bank Transfer" },
-  { value: "online", label: "Online Payment" },
 ]
 
 const paymentScheduleOptions = [
@@ -550,7 +551,7 @@ const Loader2 = ({ className, ...props }: SVGProps<SVGSVGElement>) => (
 import { AIHelpWidget } from '@/components/ai-help-widget'
 
 // Import Mail, Phone, and RefreshCw components
-import { Mail, Phone, RefreshCw } from 'lucide-react'
+import { Phone, RefreshCw } from 'lucide-react'
 import MapManager from "@/components/map-manager"
 import LotOwnerSelector from "@/components/lot-owner-selector"
 
@@ -614,7 +615,6 @@ export default function EmployeeDashboard() {
   const [clients, setClients] = useState<any[]>([])
   const [payments, setPayments] = useState<any[]>([])
   const [burials, setBurials] = useState<any[]>([])
-  const [autoRemindersEnabled, setAutoRemindersEnabled] = useState(true)
 
   const clientStatusCounts = useMemo(() => {
     const counts = {
@@ -1114,26 +1114,15 @@ export default function EmployeeDashboard() {
     const interval = setInterval(loadMessages, 10000)
     return () => clearInterval(interval)
   }, []) // Empty dependency array - runs only once and sets up interval
-
   useEffect(() => {
     if (typeof window === "undefined") return
 
-    const stored = localStorage.getItem("employeeAutoRemindersEnabled")
-    if (stored === "false") {
-      setAutoRemindersEnabled(false)
-    }
-  }, [])
+    const demoClients = (clients || []).filter((client: any) => {
+      const schedule = client?.preferred_payment_schedule || client?.preferredPaymentSchedule
+      return schedule === 'demo_5min'
+    })
 
-  useEffect(() => {
-    if (typeof window === "undefined") return
-    localStorage.setItem(
-      "employeeAutoRemindersEnabled",
-      autoRemindersEnabled ? "true" : "false"
-    )
-  }, [autoRemindersEnabled])
-
-  useEffect(() => {
-    if (typeof window === "undefined") return
+    if (demoClients.length === 0) return
 
     let isRunning = false
 
@@ -1141,23 +1130,29 @@ export default function EmployeeDashboard() {
       if (isRunning) return
       isRunning = true
       try {
-        const response = await fetch('/api/notifications/demo-reminders?intervalMinutes=5&lookaheadDays=7', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-          },
-          body: JSON.stringify({}),
-        })
-        await response.json().catch(() => ({}))
+        await Promise.all(
+          demoClients.map(async (client: any) => {
+            if (!client?.id) return
+            const response = await fetch('/api/notifications/demo-reminders', {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+              },
+              body: JSON.stringify({
+                clientId: client.id,
+                intervalMinutes: 5,
+                limit: 1,
+                lookaheadDays: 7,
+              }),
+            })
+            await response.json().catch(() => ({}))
+          })
+        )
       } catch (error) {
-        console.error('[Employee Dashboard] Auto demo reminder tick failed:', error)
+        console.error('[Employee Dashboard] Auto 5-min demo reminder tick failed:', error)
       } finally {
         isRunning = false
       }
-    }
-
-    if (!autoRemindersEnabled) {
-      return
     }
 
     const intervalMs = 5 * 60 * 1000
@@ -1168,12 +1163,10 @@ export default function EmployeeDashboard() {
     return () => {
       window.clearInterval(intervalId)
     }
-  }, [autoRemindersEnabled])
+  }, [clients])
 
   useEffect(() => {
     if (typeof window === "undefined") return
-
-    if (!autoRemindersEnabled) return
 
     const demoClients = (clients || []).filter((client: any) => {
       const schedule = client?.preferred_payment_schedule || client?.preferredPaymentSchedule
@@ -1221,7 +1214,7 @@ export default function EmployeeDashboard() {
     return () => {
       window.clearInterval(intervalId)
     }
-  }, [clients, autoRemindersEnabled])
+  }, [clients])
 
   const handleViewMessage = (msg: Message) => {
     setSelectedMessage(msg)
@@ -1523,11 +1516,73 @@ export default function EmployeeDashboard() {
         const response = await createClientInDB(clientData)
 
         if (response.success && response.data) {
-          // Update local state with new client
-          await refreshDashboard()
-
           const createdClient = response.data
           const reservedLot = createdClient.reserved_lot
+
+          // Normalize client similar to /api/dashboard so that the
+          // Registered Clients list immediately reflects the newly
+          // created record even before any subsequent full refresh.
+          const lotLabels = reservedLot
+            ? [reservedLot.lot_number || reservedLot.id].filter(Boolean)
+            : []
+
+          const recomputedBalance = reservedLot
+            ? (() => {
+                const rawBalance = typeof reservedLot.balance === 'number' ? reservedLot.balance : NaN
+                const rawPrice = typeof reservedLot.price === 'number' ? reservedLot.price : NaN
+                if (!Number.isNaN(rawBalance) && rawBalance > 0) return Number(rawBalance)
+                if (!Number.isNaN(rawPrice)) return Number(rawPrice)
+                return typeof createdClient.balance === 'number' ? Number(createdClient.balance) : 0
+              })()
+            : (typeof createdClient.balance === 'number' ? Number(createdClient.balance) : 0)
+
+          const normalizedClient: any = {
+            ...createdClient,
+            lots: lotLabels,
+            balance: recomputedBalance,
+          }
+
+          setClients((prev) => {
+            const withoutDuplicate = (prev || []).filter((c: any) => c.id !== normalizedClient.id)
+            return [normalizedClient, ...withoutDuplicate]
+          })
+
+          setDashboardData((prev: any) => {
+            if (!prev) {
+              return {
+                lots: [],
+                clients: [normalizedClient],
+                payments: [],
+                burials: [],
+                pendingInquiries: [],
+                recentBurials: [],
+                stats: {
+                  totalLots: 0,
+                  occupiedLots: 0,
+                  availableLots: 0,
+                  totalClients: 1,
+                  monthlyRevenue: 0,
+                  pendingInquiries: 0,
+                  overduePayments: 0,
+                },
+              }
+            }
+
+            const existingClients = Array.isArray(prev.clients) ? prev.clients : []
+            const updatedClients = [
+              normalizedClient,
+              ...existingClients.filter((c: any) => c.id !== normalizedClient.id),
+            ]
+
+            return {
+              ...prev,
+              clients: updatedClients,
+              stats: {
+                ...prev.stats,
+                totalClients: updatedClients.length,
+              },
+            }
+          })
 
           if (reservedLot && clientPlanPreview) {
             toast({
@@ -3110,7 +3165,7 @@ export default function EmployeeDashboard() {
 
     if (scheduleType === "full") {
       interestRate = 0
-      installmentCount = 1
+      installmentCount = 0
     } else if (scheduleType === "yearly") {
       interestRate = 0.05
       installmentCount = 1
@@ -3123,8 +3178,22 @@ export default function EmployeeDashboard() {
     }
 
     const totalWithInterest = principal * (1 + interestRate)
-    const rawInstallment = totalWithInterest / installmentCount
-    const installmentAmount = Math.round(rawInstallment * 100) / 100
+
+    let downPayment = 0
+    let effectiveInstallmentCount = installmentCount
+
+    if (scheduleType === "full") {
+      downPayment = Math.round(totalWithInterest * 100) / 100
+      effectiveInstallmentCount = 0
+    } else {
+      const downPaymentRate = 0.2
+      downPayment = Math.round(principal * downPaymentRate * 100) / 100
+    }
+
+    const remainingBalance = Math.max(0, totalWithInterest - downPayment)
+    const installmentAmount = effectiveInstallmentCount > 0
+      ? Math.round((remainingBalance / effectiveInstallmentCount) * 100) / 100
+      : 0
 
     const signedAtDate = new Date(clientFormData.contractSignedAt)
     let firstDue = new Date(signedAtDate)
@@ -3144,9 +3213,11 @@ export default function EmployeeDashboard() {
       principal,
       interestRate,
       totalWithInterest,
-      installmentCount,
+      installmentCount: effectiveInstallmentCount,
       installmentAmount,
       firstDueDate,
+      downPayment,
+      remainingBalance,
     })
   }, [clientFormData.selectedLotId, clientFormData.contractSignedAt, clientFormData.preferredPaymentSchedule, lotNumberOptions])
 
@@ -3246,7 +3317,7 @@ export default function EmployeeDashboard() {
     )
   }
 
-  const filteredClients = dashboardData.clients.filter(
+  const filteredClients = clients.filter(
     (client: any) =>
       client.name.toLowerCase().includes(clientSearchTerm.toLowerCase()) ||
       client.email.toLowerCase().includes(clientSearchTerm.toLowerCase()) ||
@@ -3538,9 +3609,6 @@ export default function EmployeeDashboard() {
             </TabsTrigger>
             <TabsTrigger value="clients" className="px-2 sm:px-4">
               Clients
-            </TabsTrigger>
-            <TabsTrigger value="payments" className="px-2 sm:px-4">
-              Payments
             </TabsTrigger>
             <TabsTrigger value="approvals" className="px-2 sm:px-4 relative">
               Approvals
@@ -4313,6 +4381,14 @@ export default function EmployeeDashboard() {
                               <p>₱{formatCurrency(clientPlanPreview.totalWithInterest)}</p>
                             </div>
                             <div>
+                              <p className="font-semibold">Required Down Payment (Cashier)</p>
+                              <p>₱{formatCurrency(clientPlanPreview.downPayment)}</p>
+                            </div>
+                            <div>
+                              <p className="font-semibold">Remaining Balance</p>
+                              <p>₱{formatCurrency(clientPlanPreview.remainingBalance)}</p>
+                            </div>
+                            <div>
                               <p className="font-semibold">Installments</p>
                               <p>
                                 {clientPlanPreview.installmentCount} × ₱{formatCurrency(clientPlanPreview.installmentAmount)}
@@ -4727,205 +4803,6 @@ export default function EmployeeDashboard() {
             </Card>
           </TabsContent>
 
-          <TabsContent value="payments" className="space-y-6">
-            <Card>
-              <CardHeader>
-                <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-4">
-                  <div>
-                    <CardTitle>Payment Management</CardTitle>
-                    <CardDescription>Monitor client balances and access payment documents</CardDescription>
-                  </div>
-                  <div className="flex flex-wrap gap-2 justify-end">
-                    <Button
-                      variant="outline"
-                      size="sm"
-                      onClick={refreshDashboard}
-                      disabled={isLoading}
-                      className="flex items-center gap-2"
-                    >
-                      <RefreshCw className={`h-4 w-4 ${isLoading ? 'animate-spin' : ''}`} />
-                      Refresh
-                    </Button>
-                    <Button
-                      variant={autoRemindersEnabled ? "default" : "outline"}
-                      size="sm"
-                      onClick={() => setAutoRemindersEnabled((prev) => !prev)}
-                      className="flex items-center gap-2"
-                    >
-                      <Mail className="h-4 w-4" />
-                      {autoRemindersEnabled ? "Auto Emails: ON" : "Auto Emails: OFF"}
-                    </Button>
-                    <div className="relative">
-                      <Search className="absolute left-3 top-3 h-4 w-4 text-gray-400" />
-                      <Input
-                        placeholder="Search payments..."
-                        value={paymentSearchTerm}
-                        onChange={(e) => setPaymentSearchTerm(e.target.value)}
-                        className="pl-10 w-64"
-                      />
-                    </div>
-                    <Select defaultValue="all">
-                      <SelectTrigger className="w-[150px]">
-                        <SelectValue placeholder="Filter Status" />
-                      </SelectTrigger>
-                      <SelectContent>
-                        <SelectItem value="all">All Status</SelectItem>
-                        <SelectItem value="pending">Pending</SelectItem>
-                        <SelectItem value="completed">Completed</SelectItem>
-                        <SelectItem value="overdue">Overdue</SelectItem>
-                      </SelectContent>
-                    </Select>
-                  </div>
-                </div>
-              </CardHeader>
-              <CardContent>
-                <div className="grid grid-cols-1 md:grid-cols-3 gap-4 mb-6">
-                  <Card>
-                    <CardContent className="p-4">
-                      <div className="text-center">
-                        <p className="text-xl sm:text-2xl font-bold text-green-600">
-                          ₱{formatCurrency(dashboardData.stats.monthlyRevenue)}
-                        </p>
-                        <p className="text-sm text-gray-600">Monthly Payments Received</p>
-                      </div>
-                    </CardContent>
-                  </Card>
-                  <Card>
-                    <CardContent className="p-4">
-                      <div className="text-center">
-                        <p className="text-xl sm:text-2xl font-bold text-orange-600">
-                          {dashboardData.stats.overduePayments}
-                        </p>
-                        <p className="text-sm text-gray-600">Overdue Balances</p>
-                      </div>
-                    </CardContent>
-                  </Card>
-                  <Card>
-                    <CardContent className="p-4">
-                      <div className="text-center">
-                        <p className="text-xl sm:text-2xl font-bold text-blue-600">
-                          ₱{formatCurrency(clients.reduce((sum, client) => sum + (client.balance || 0), 0))}
-                        </p>
-                        <p className="text-sm text-gray-600">Total Outstanding Balance</p>
-                      </div>
-                    </CardContent>
-                  </Card>
-                </div>
-
-                <div className="overflow-x-auto">
-                  <table className="min-w-full divide-y divide-gray-200">
-                    <thead>
-                      <tr>
-                        <th className="px-6 py-3 bg-gray-50 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">
-                          Client
-                        </th>
-                        <th className="px-6 py-3 bg-gray-50 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">
-                          Amount
-                        </th>
-                        <th className="px-6 py-3 bg-gray-50 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">
-                          Scheduled Date
-                        </th>
-                        <th className="px-6 py-3 bg-gray-50 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">
-                          Payment Method
-                        </th>
-                        <th className="px-6 py-3 bg-gray-50 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">
-                          Status
-                        </th>
-                        <th className="px-6 py-3 bg-gray-50 text-right text-xs font-medium text-gray-500 uppercase tracking-wider">
-                          Documents
-                        </th>
-                      </tr>
-                    </thead>
-                    <tbody className="bg-white divide-y divide-gray-200">
-                      {filteredPayments.map((payment: any) => (
-                        <tr key={payment.id} className={payment.status === "Pending" ? "bg-yellow-50" : ""}>
-                          <td className="px-6 py-4 whitespace-nowrap">
-                            <div>
-                              <p className="font-medium text-gray-900">{payment.client}</p>
-                              <p className="text-xs text-gray-500">Ref: {payment.reference}</p>
-                            </div>
-                          </td>
-                          <td className="px-6 py-4 whitespace-nowrap">
-                            <span className="font-semibold text-gray-900">₱{formatCurrency(payment.amount)}</span>
-                          </td>
-                          <td className="px-6 py-4 whitespace-nowrap">
-                            <div>
-                              <p className="text-sm text-gray-900">
-                                {payment.payment_date ? new Date(payment.payment_date).toLocaleDateString() : payment.date ? new Date(payment.date).toLocaleDateString() : 'N/A'}
-                              </p>
-                              {payment.status === "Pending" && payment.payment_date && (
-                                <p className="text-xs text-gray-500">
-                                  {new Date(payment.payment_date) < new Date() ? '⚠️ Past due' : '📅 Upcoming'}
-                                </p>
-                              )}
-                            </div>
-                          </td>
-                          <td className="px-6 py-4 whitespace-nowrap">
-                            <span className="text-sm text-gray-600">{payment.method || payment.payment_method || 'N/A'}</span>
-                          </td>
-                          <td className="px-6 py-4 whitespace-nowrap">
-                            <Badge variant={
-                              payment.status === "Paid" || payment.status === "Completed" ? "default" :
-                                payment.status === "Pending" || payment.status === "Under Payment" ? "secondary" :
-                                  "destructive"
-                            }>
-                              {payment.status}
-                            </Badge>
-                          </td>
-                          <td className="px-6 py-4 whitespace-nowrap text-right">
-                            <div className="flex flex-wrap gap-2 justify-end">
-                              {payment.contract_pdf_url && (
-                                <Button variant="outline" size="sm" asChild>
-                                  <a
-                                    href={payment.contract_pdf_url}
-                                    target="_blank"
-                                    rel="noopener noreferrer"
-                                    className="flex items-center gap-1"
-                                  >
-                                    <Download className="h-4 w-4" />
-                                    Contract
-                                  </a>
-                                </Button>
-                              )}
-                              {payment.invoice_pdf_url && (
-                                <Button variant="outline" size="sm" asChild>
-                                  <a
-                                    href={payment.invoice_pdf_url}
-                                    target="_blank"
-                                    rel="noopener noreferrer"
-                                    className="flex items-center gap-1"
-                                  >
-                                    <Download className="h-4 w-4" />
-                                    Invoice
-                                  </a>
-                                </Button>
-                              )}
-                              {payment.receipt_pdf_url && (
-                                <Button variant="outline" size="sm" asChild>
-                                  <a
-                                    href={payment.receipt_pdf_url}
-                                    target="_blank"
-                                    rel="noopener noreferrer"
-                                    className="flex items-center gap-1"
-                                  >
-                                    <Download className="h-4 w-4" />
-                                    Receipt
-                                  </a>
-                                </Button>
-                              )}
-                              {!payment.contract_pdf_url && !payment.invoice_pdf_url && !payment.receipt_pdf_url && (
-                                <span className="text-xs text-gray-400">No documents</span>
-                              )}
-                            </div>
-                          </td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
-              </CardContent>
-            </Card>
-          </TabsContent>
 
           <TabsContent value="approvals" className="space-y-6">
             <Card>

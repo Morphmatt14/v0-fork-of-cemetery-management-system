@@ -117,8 +117,19 @@ export async function POST(request: NextRequest) {
     const invoiceBucket = process.env.NEXT_PUBLIC_INVOICE_BUCKET || 'documents'
     const invoiceLinks: string[] = []
 
-    for (const installment of insertedInstallments) {
+    // Pre-sort installments by due date so we can derive the next
+    // upcoming payments for each generated invoice.
+    const sortedInstallments = [...insertedInstallments].sort(
+      (a, b) => new Date(a.due_date).getTime() - new Date(b.due_date).getTime()
+    )
+
+    for (const installment of sortedInstallments) {
       try {
+        const upcomingForInvoice = sortedInstallments
+          .filter((inst) => inst.id !== installment.id && new Date(inst.due_date).getTime() >= new Date(installment.due_date).getTime())
+          .sort((a, b) => new Date(a.due_date).getTime() - new Date(b.due_date).getTime())
+          .slice(0, 2)
+
         const { buffer, invoiceNumber } = await generateInvoicePdfBuffer({
           client: clientRes.data,
           lot: {
@@ -138,7 +149,12 @@ export async function POST(request: NextRequest) {
             id: installment.id,
             due_date: installment.due_date,
             amount: installment.amount
-          }
+          },
+          upcomingInstallments: upcomingForInvoice.map((inst) => ({
+            id: inst.id,
+            due_date: inst.due_date,
+            amount: inst.amount
+          }))
         })
 
         const storagePath = `invoices/${plan.id}/${invoiceNumber}.pdf`

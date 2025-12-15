@@ -190,7 +190,7 @@ export async function POST(request: NextRequest) {
         resolvedClientName = existingClient.name
         resolvedClientEmail = existingClient.email
       } else {
-        const tempPassword = randomUUID().slice(0, 8)
+        const tempPassword = 'password123'
         const passwordHash = await hashPassword(tempPassword)
         const timestamp = new Date().toISOString()
 

@@ -109,6 +109,9 @@ interface InvoiceContext {
   lot: LotInfo
   plan: PlanInfo
   installment: InstallmentInfo
+  // Optional: upcoming installments for this plan so the invoice can
+  // communicate the next scheduled payments (e.g. next 2 monthly dues).
+  upcomingInstallments?: InstallmentInfo[]
 }
 
 interface CashierInfo {
@@ -201,6 +204,26 @@ export async function generateInvoicePdfBuffer(context: InvoiceContext) {
     doc.text(`Installment ID: ${context.installment.id}`)
     doc.text(`Due Date: ${formatDate(context.installment.due_date)}`)
     doc.text(`Amount Due: ${formatCurrency(context.installment.amount)}`)
+
+    if (context.upcomingInstallments && context.upcomingInstallments.length > 0) {
+      const nextTwo = context.upcomingInstallments
+        .slice()
+        .sort((a, b) => new Date(a.due_date).getTime() - new Date(b.due_date).getTime())
+        .slice(0, 2)
+
+      if (nextTwo.length > 0) {
+        doc.moveDown(1)
+        doc.fontSize(14).text('Upcoming Payments (Next 2)', { underline: true })
+        doc.fontSize(12)
+
+        nextTwo.forEach((inst, index) => {
+          const labelIndex = index + 1
+          doc.text(
+            `Payment ${labelIndex}: ${formatCurrency(inst.amount)} due ${formatDate(inst.due_date)}`
+          )
+        })
+      }
+    }
 
     doc.moveDown(1)
     doc.fontSize(12)

@@ -1,19 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server'
-import { createClient } from '@supabase/supabase-js'
+import { supabaseServer } from '@/lib/supabase-server'
 
 export const dynamic = 'force-dynamic'
-
-// Initialize Supabase client with service role key to bypass RLS
-const supabase = createClient(
-  process.env.NEXT_PUBLIC_SUPABASE_URL!,
-  process.env.SUPABASE_SERVICE_ROLE_KEY!,
-  {
-    auth: {
-      autoRefreshToken: false,
-      persistSession: false
-    }
-  }
-)
 
 const LOT_TYPE_LABEL_MAP: Record<string, string> = {
   standard: 'Lawn Lot',
@@ -54,20 +42,20 @@ const deriveSectionLabel = (lot: any, mapName?: string | null) => {
  */
 export async function GET(request: NextRequest) {
   try {
-    console.log('[Dashboard API] Fetching dashboard data...')
+    console.log('[Dashboard API] Fetching dashboard data with URL:', process.env.NEXT_PUBLIC_SUPABASE_URL)
 
     // Fetch all data in parallel (excluding soft-deleted records)
     const [lotsRes, clientsRes, paymentsRes, burialsRes, inquiriesRes, mapsRes] = await Promise.all([
-      supabase.from('lots').select('*').is('deleted_at', null).order('created_at', { ascending: false }),
-      supabase.from('clients').select('*').is('deleted_at', null).order('created_at', { ascending: false }),
-      supabase
+      supabaseServer.from('lots').select('*').is('deleted_at', null).order('created_at', { ascending: false }),
+      supabaseServer.from('clients').select('*').is('deleted_at', null).order('created_at', { ascending: false }),
+      supabaseServer
         .from('payments')
         .select('*, clients(name, email, contract_pdf_url), lots(lot_number)')
         .is('deleted_at', null)
         .order('payment_date', { ascending: false }),
-      supabase.from('burials').select('*').is('deleted_at', null).order('created_at', { ascending: false }),
-      supabase.from('inquiries').select('*').is('deleted_at', null).order('created_at', { ascending: false }),
-      supabase.from('cemetery_maps').select('id, name').is('deleted_at', null),
+      supabaseServer.from('burials').select('*').is('deleted_at', null).order('created_at', { ascending: false }),
+      supabaseServer.from('inquiries').select('*').is('deleted_at', null).order('created_at', { ascending: false }),
+      supabaseServer.from('cemetery_maps').select('id, name').is('deleted_at', null),
     ])
 
     // Handle errors gracefully - return empty arrays instead of failing
@@ -209,6 +197,7 @@ export async function GET(request: NextRequest) {
 
     return NextResponse.json({
       success: true,
+      envSupabaseUrl: process.env.NEXT_PUBLIC_SUPABASE_URL || null,
       data: {
         lots: normalizedLots,
         clients: normalizedClients,

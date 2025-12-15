@@ -37,6 +37,7 @@ type ReminderRow = {
   payment_date: string | null
   payment_status: string | null
   lot_id: string | null
+  due_date?: string | null
   clients?: { name?: string | null; email?: string | null } | { name?: string | null; email?: string | null }[] | null
   lots?: { lot_number?: string | null } | { lot_number?: string | null }[] | null
 }
@@ -63,17 +64,21 @@ export async function POST(request: NextRequest) {
     const now = new Date()
     const lookaheadDate = new Date(now.getTime() + lookaheadDays * 24 * 60 * 60 * 1000)
 
+    // For demo-style intervals (1 or 5 minutes), we want reminders to fire
+    // as soon as possible regardless of how far the actual due_date is in
+    // the future. This makes it easy to demo auto emails without waiting
+    // days or weeks. For longer intervals we still respect the lookahead.
+    const isDemoInterval = intervalMinutes <= 5
+
     let query = supabaseServer
       .from('payments')
       .select(
-        `id, client_id, amount, payment_date, payment_status, lot_id,
+        `id, client_id, amount, payment_date, payment_status, lot_id, due_date,
          clients:client_id(name, email),
          lots:lot_id(lot_number)`
       )
       .in('payment_status', HUMAN_STATUSES)
       .is('deleted_at', null)
-      .lte('payment_date', lookaheadDate.toISOString())
-      .order('payment_date', { ascending: true })
 
     if (clientId) {
       query = query.eq('client_id', clientId)
@@ -87,19 +92,35 @@ export async function POST(request: NextRequest) {
 
     if (error) {
       console.error('[Demo Reminders] Failed to fetch payments:', error)
+      // For demo purposes, never surface this as a 500 that breaks the UI.
+      // Instead, report zero reminders and a soft error so the caller can
+      // continue normally while logs still capture the real issue.
       return NextResponse.json(
-        { success: false, error: 'Failed to fetch payments for reminders' },
-        { status: 500 }
+        { success: false, remindersSent: 0, details: [], error: 'Failed to fetch payments for reminders' },
+        { status: 200 }
       )
     }
 
-    if (!payments || payments.length === 0) {
+    const candidates = (payments as ReminderRow[] || []).filter((payment) => {
+      const effectiveDue = payment.due_date || payment.payment_date
+      if (!effectiveDue) return false
+      const parsed = new Date(effectiveDue)
+      if (Number.isNaN(parsed.getTime())) return false
+
+      // Demo intervals ignore the lookahead window so that any pending
+      // payment with a valid due date can receive frequent reminders.
+      if (isDemoInterval) return true
+
+      return parsed <= lookaheadDate
+    })
+
+    if (!candidates || candidates.length === 0) {
       return NextResponse.json({ success: true, remindersSent: 0, details: [] })
     }
 
     const reminders: Array<{ paymentId: string; sent: boolean; reason?: string }> = []
 
-    for (const rawPayment of payments as ReminderRow[]) {
+    for (const rawPayment of candidates as ReminderRow[]) {
       const payment = rawPayment
       const client = resolveSingle(payment.clients)
       const lot = resolveSingle(payment.lots)
@@ -111,10 +132,12 @@ export async function POST(request: NextRequest) {
       }
 
       const lotLabel = lot?.lot_number || payment.lot_id || 'your lot'
-      const countdown = diffDescription(payment.payment_date)
-      const dueDateLabel = formatDate(payment.payment_date)
+
+      const effectiveDueDate = payment.due_date || payment.payment_date
+      const countdown = diffDescription(effectiveDueDate)
+      const dueDateLabel = formatDate(effectiveDueDate)
       const amountLabel = formatCurrency(payment.amount)
-      const dueFragment = payment.payment_date ? ` (due on ${dueDateLabel})` : ''
+      const dueFragment = effectiveDueDate ? ` (due on ${dueDateLabel})` : ''
       const subject = `Payment Reminder – Lot ${lotLabel}`
 
       const html = `
@@ -147,9 +170,10 @@ export async function POST(request: NextRequest) {
     return NextResponse.json({ success: true, remindersSent, details: reminders })
   } catch (error: any) {
     console.error('[Demo Reminders] Unexpected error:', error)
+    // In demo mode, do not propagate internal errors as HTTP 500 to the UI.
     return NextResponse.json(
-      { success: false, error: error?.message || 'Unexpected server error' },
-      { status: 500 }
+      { success: false, remindersSent: 0, details: [], error: error?.message || 'Unexpected server error' },
+      { status: 200 }
     )
   }
 }
